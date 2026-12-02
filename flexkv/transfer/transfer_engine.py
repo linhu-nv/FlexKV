@@ -89,10 +89,24 @@ def register_op_to_buffer(op: TransferOp, pin_buffer: SharedOpPool) -> None:
         TransferType.H2PEERSSD: (2, 6),# CPU -> PEER_SSD
     }
 
+    num_blocks = max(op.src_block_ids.size, op.dst_block_ids.size)
+    if num_blocks > pin_buffer.max_block_num:
+        # Slot ids stay -1, so the worker reads the block ids off the op.
+        pin_buffer.note_inline_op(num_blocks)
+        return
+
     src_device, dst_device = transfer_type_to_devices.get(op.transfer_type, (0, 0))
 
     op.src_slot_id = pin_buffer.allocate_slot(op.src_block_ids, device_type_prefix=src_device)
     op.dst_slot_id = pin_buffer.allocate_slot(op.dst_block_ids, device_type_prefix=dst_device)
+
+def op_buffer_row_blocks(num_cpu_blocks: int) -> int:
+    """Blocks per op buffer row: the configured cap, but never wider than
+    the CPU pool (the old width), so small pools do not grow."""
+    cap = GLOBAL_CONFIG_FROM_ENV.op_buffer_max_blocks
+    if cap <= 0:
+        raise ValueError(f"FLEXKV_OP_BUFFER_MAX_BLOCKS must be positive, got {cap}")
+    return min(cap, num_cpu_blocks)
 
 def free_op_from_buffer(op: TransferOp, pin_buffer: SharedOpPool) -> None:
     if op.src_slot_id != -1:
@@ -207,7 +221,13 @@ class TransferEngine:
             GLOBAL_CONFIG_FROM_ENV.index_accel and cache_config.enable_kv_sharing
         )
 
-        self.pin_buffer = SharedOpPool(2048, self.cache_config.num_cpu_blocks)
+        self.pin_buffer = SharedOpPool(
+            2048, op_buffer_row_blocks(self.cache_config.num_cpu_blocks))
+        max_op_num, row_blocks = self.pin_buffer.get_buffer_size()
+        flexkv_logger.info(
+            f"op buffer: {max_op_num} slots x {row_blocks} blocks "
+            f"({max_op_num * row_blocks * 8 / (1024 ** 3):.3f} GiB, "
+            f"CPU pool {self.cache_config.num_cpu_blocks} blocks)")
 
         self.op_id_to_nvtx_range: Dict[int, str] = {}
 

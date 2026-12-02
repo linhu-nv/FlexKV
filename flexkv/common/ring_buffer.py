@@ -28,6 +28,23 @@ class SharedOpPool:
 
         self.lock = threading.Lock()
 
+        self.num_inline_ops = 0
+        self._last_inline_log = float("-inf")
+
+    def note_inline_op(self, num_blocks: int) -> None:
+        """Count an op too large for a row; its block ids travel with the op."""
+        with self.lock:
+            self.num_inline_ops += 1
+            now = time.monotonic()
+            if now - self._last_inline_log < 60:
+                return
+            self._last_inline_log = now
+            count = self.num_inline_ops
+        flexkv_logger.info(
+            f"op with {num_blocks} blocks exceeds the op buffer row "
+            f"({self.max_block_num} blocks); passing its block ids inline "
+            f"({count} such ops so far)")
+
     def allocate_slot(self, block_ids: np.ndarray, device_type_prefix: int = 0):
         """
         Allocating a slot for the given block ids

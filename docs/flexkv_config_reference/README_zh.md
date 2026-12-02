@@ -119,6 +119,7 @@ swa_multi_group: false
 | `FLEXKV_CE_GATHER_THREADS` | int | 4 | CPU 并行 gather/scatter 线程池的线程数，用于 `SEGMENT_SCATTER` / `GATHER_SCATTER` 路径（BLOCKFIRST 散列布局）。未设置 = `4`（开启并行，默认 4 线程）；`0` = 关闭并行（单线程 memcpy 基线）；`N>0` = 开启并行，使用 N 个线程（含调用线程）。线程池为 `thread_local`——每个 GPU 调度线程拥有独立的线程池，无跨 GPU 竞争。LAYERFIRST 布局会将连续 block 合并为一次大拷贝，不使用线程池 |
 | `FLEXKV_CE_GATHER_NT` | bool | 1 | 控制 CPU scatter/gather 路径中对 staging buffer / KV pool 目标地址的非时间（NT）存储（AVX-512 / AVX2 streaming store）。`1` = **默认**：使用 NT 存储以避免 RFO 流量和缓存污染；`0` = 回退到 `std::memcpy`。非 x86 平台不支持 NT 存储，无论此设置如何均使用 `memcpy` |
 | `FLEXKV_LAYERWISE_NOTIFY_MODE` | str | "hostfunc" | layerwise H2D 传输在每个 layer batch 完成后通知推理引擎的机制：<br/>• `hostfunc` - 默认。使用 `cudaLaunchHostFunc` 在 CUDA stream 上排队一个 host callback，GPU 完成该 batch 时精确触发<br/>• `polling` - 后台线程通过 `cudaEventQuery` 轮询每 batch 的 CUDA event，所有 GPU 完成该 batch 后立即写 eventfd。避免 `cudaLaunchHostFunc` 的跨线程调度开销；在 NVIDIA 8x GPU 上实测快于 `hostfunc`（cuda 引擎：small 0.60→0.40ms 1.50x，medium 4.39→1.87ms 2.35x，large 16.79→16.62ms 1.01x）。代价是每个 `LayerwiseTransferGroup` 实例占用一个 busy-polling CPU 线程 |
+| `FLEXKV_OP_BUFFER_MAX_BLOCKS` | int | 65536 | transfer engine 共享 op buffer 每行的宽度（block 数）。op buffer 共 2048 行 int64 block id，与 transfer worker 共享并被其 pin 住。实际行宽为 `min(该值, CPU block 数)`，默认值下每个 transfer engine 最多占 1 GiB，而不是每个 CPU block 16 KiB。block 数超过一行的 op 直接把 block id 随 op 传给 worker，这种规模下额外开销远小于 1 ms |
 
 ---
 

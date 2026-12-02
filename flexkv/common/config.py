@@ -939,6 +939,10 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
 
     enable_transfer_trace=bool(int(os.getenv('FLEXKV_TRANSFER_TRACE', 0))),
 
+    # Width of one row of the transfer engine's shared op buffer, in blocks.
+    # Ops with more blocks than this pass their block ids inline instead.
+    op_buffer_max_blocks=int(os.getenv('FLEXKV_OP_BUFFER_MAX_BLOCKS', 65536)),
+
     lt_pool_initial_capacity=int(os.getenv('FLEXKV_LT_POOL_INITIAL_CAPACITY', 10000000)),
     refresh_batch_size=int(os.getenv('FLEXKV_REFRESH_BATCH_SIZE', 256)),
     rebuild_interval_ms=int(os.getenv('FLEXKV_REBUILD_INTERVAL_MS', 2000)),
