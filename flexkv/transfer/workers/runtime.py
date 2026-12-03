@@ -326,7 +326,8 @@ class TransferWorkerBase(ABC):
 
         handle = WorkerHandle(
             worker_id, parent_conn, process, ready_event, finished_ops_queue,
-            isolate_remote=bool(getattr(cls, "_is_remote_worker", False)),
+            isolate_remote=bool(getattr(cls, "_is_remote_worker", False)
+                                or getattr(cls, "_isolate_pipe", False)),
         )
         handle.kind = cls.__name__
         return handle

@@ -68,6 +68,11 @@ def partition_contiguous_ssd_runs(
 
 
 class CPUSSDDiskTransferWorker(TransferWorkerBase):
+    # SSD I/O is synchronous and, under a write backlog, minutes behind.
+    # A blocking send into this worker's pipe would stall the engine's one
+    # scheduler thread, and with it every H2D / layerwise restore.
+    _isolate_pipe = True
+
     def __init__(self,
                  worker_id: int,
                  transfer_conn: Connection,
