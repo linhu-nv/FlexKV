@@ -671,6 +671,10 @@ class SWAPoolConfig:
     multi_group: bool = False
     # Inferred by the framework adapter, including all SWA/state sidecars.
     snapshot_bytes: Optional[int] = None
+    # True when each TP rank holds a different slice of the snapshot (the
+    # head-sharded recurrent state of a linear-attention layer), so a host slot
+    # keeps one copy per TP rank of the node even if the main KV is rank-shared.
+    rank_sharded: bool = False
     evict_ratio: float = 0.1           # Fraction of pool to evict when full
     pin_memory: bool = True            # Use pinned memory for async DMA
     layer_groups: Optional[List['LayerGroupSpec']] = None
