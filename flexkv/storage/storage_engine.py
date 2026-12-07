@@ -231,7 +231,7 @@ class StorageEngine:
                     kv_dim=1,
                     num_kv_heads=1,
                     layer_groups=self._swa_layer_groups,
-                    tp_size=self._model_config.host_rank_copies,
+                    tp_size=self._swa_host_copies(swa_cfg),
                 )
                 if self._radix_client is not None:
                     self._attach_radix_pool(self._swa_cpu_layout, torch.uint8, is_swa=True)
@@ -265,7 +265,7 @@ class StorageEngine:
                     kv_dim=1,
                     num_kv_heads=1,
                     layer_groups=self._swa_layer_groups,
-                    tp_size=self._model_config.host_rank_copies,
+                    tp_size=self._swa_host_copies(swa_cfg),
                 )
                 self.allocate(
                     device_type=DeviceType.SSD,
@@ -302,7 +302,7 @@ class StorageEngine:
                     kv_dim=1,
                     num_kv_heads=1,
                     layer_groups=self._swa_layer_groups,
-                    tp_size=self._model_config.host_rank_copies,
+                    tp_size=self._swa_host_copies(swa_cfg),
                 )
                     swa_remote_path = self._cache_config.remote_cache_path
                     if isinstance(swa_remote_path, str):
@@ -321,6 +321,13 @@ class StorageEngine:
                         remote_config_custom=self._cache_config.remote_config_custom,
                     )
 
+
+    def _swa_host_copies(self, swa_cfg) -> int:
+        """TP slices one SWA/state host slot holds: one per rank of the node
+        when the ranks' snapshots differ, else as many as the main KV keeps."""
+        if getattr(swa_cfg, "rank_sharded", False):
+            return self._model_config.tp_size_per_node
+        return self._model_config.host_rank_copies
 
     def _attach_radix_pool(self,
                            layout: KVCacheLayout,

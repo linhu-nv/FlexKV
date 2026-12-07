@@ -50,6 +50,7 @@ from flexkv.integration.sglang.comm import (
 )
 
 from flexkv.common.config import (
+    SWAPoolConfig,
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
     recompute_cache_block_counts,
@@ -221,6 +222,10 @@ class FlexKVConnector:
     """
 
     _chunked_namespace_supported = True
+    # Linear-attention / Mamba state groups held in the SWA pool, and the
+    # attention layer ids of a hybrid model's KV buffers (None: all layers).
+    _state_groups = None
+    _attention_layer_ids = None
 
     @property
     def supports_cache_namespace(self) -> bool:
@@ -254,8 +259,20 @@ class FlexKVConnector:
         pp_group: Any = None,
         attn_tp_group: Any = None,
         attn_cp_group: Any = None,
+        state_groups: Optional[List[Dict[str, Any]]] = None,
+        attention_layer_ids: Optional[Sequence[int]] = None,
     ) -> None:
+        """``state_groups`` (linear-attention / Mamba models): the per-layer
+        state tensors of the GPU state pool, each ``{"name", "buffers",
+        "layer_ids"}`` with ``buffers[i]`` shaped ``[num_slots, ...]``. FlexKV
+        keeps one snapshot of them per radix node in its SWA pool, and a prefix
+        is reusable only up to a node that holds one. ``attention_layer_ids``:
+        the model layers ``kvcache`` holds, when it does not hold all of them."""
         self.page_size = int(page_size)
+        self._state_groups = list(state_groups) if state_groups else None
+        self._attention_layer_ids = (
+            list(attention_layer_ids) if attention_layer_ids is not None else None
+        )
 
         # 1. Resolve FlexKV config from env + sglang server args.
         self.flexkv_config = FlexKVConfig.from_env()
@@ -356,6 +373,8 @@ class FlexKVConnector:
             )
 
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
+        if self._state_groups is not None:
+            self._configure_state_pool()
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
             snapshot_bytes = sum(
@@ -692,7 +711,7 @@ class FlexKVConnector:
                     token_ids=tids_np,
                     token_mask=mask_np,
                     cpu_only=getattr(self, "_chunked_prefetch", False),
-                    swa_aware=self._swa_kv_pool is not None,
+                    swa_aware=self._has_swa_pool(),
                     namespace=namespace,
                     block_hashes=block_hashes,
                 )
@@ -826,6 +845,7 @@ class FlexKVConnector:
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        state_slot: Optional[int] = None,
     ) -> int:
         """Synchronous load: ``launch`` + ``wait``.
 
@@ -833,6 +853,10 @@ class FlexKVConnector:
         responsible for having allocated ``slot_mapping`` of length
         equal to ``hit_length`` from a prior ``lookup_kv``.
         """
+        if self._state_groups is not None and (state_slot is None or int(state_slot) < 0):
+            # The planned GET carries a state H2D whose GPU slot only the
+            # caller knows; without it the op would land in an unknown slot.
+            raise ValueError(f"retrieve_kv: state slot required for rid={rid}")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         if fkv_task_id < 0:
             return 0
@@ -842,7 +866,7 @@ class FlexKVConnector:
         load_start_ns = time.perf_counter_ns()
 
         slot_mapping_cpu = self._to_cpu_int64(slot_mapping)
-        swa_slot_mapping = self._build_swa_slot_mapping(slot_mapping)
+        swa_slot_mapping = self._build_swa_slot_mapping(slot_mapping, state_slot)
         swa_slots = 0 if swa_slot_mapping is None else int(swa_slot_mapping.numel())
 
         # Cross-node PP receivers must send their slot mapping back to
@@ -1361,7 +1385,7 @@ class FlexKVConnector:
         # TODO: add stage-local mapping sidebands for PP and carry
         # the GPU full-to-SWA translation in the asynchronous store protocol.
         return not bool(getattr(self._sync_ctx, "is_pp_active", False)) and (
-            self._swa_kv_pool is None
+            not self._has_swa_pool()
         )
 
     def sync_ready_store_rids(self, ready_rids: List[str]) -> List[str]:
@@ -1383,6 +1407,7 @@ class FlexKVConnector:
         namespace: Optional[List[str]] = None,
         swa: bool = True,
         block_hashes: Optional[np.ndarray] = None,
+        state_slot: Optional[int] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1492,7 +1517,8 @@ class FlexKVConnector:
                     ):
                         slot_mapping_cpu = self._to_cpu_int64(filtered)
                         swa_slot_mapping = (
-                            self._build_swa_slot_mapping(filtered) if swa else None
+                            self._build_swa_slot_mapping(filtered, state_slot)
+                            if swa else None
                         )
                     swa_slots = (
                         0
@@ -1735,7 +1761,7 @@ class FlexKVConnector:
                     token_ids=np.asarray(token_ids, dtype=np.int64),
                     namespace=namespace,
                     block_hashes=block_hashes,
-                    swa_aware=self._swa_kv_pool is not None,
+                    swa_aware=self._has_swa_pool(),
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older
@@ -1865,7 +1891,7 @@ class FlexKVConnector:
                     replace(
                         self._chunked_prefetch_options,
                         candidate_start_token=candidate_start_token,
-                        swa_aware=self._swa_kv_pool is not None,
+                        swa_aware=self._has_swa_pool(),
                     ),
                     namespace=namespace,
                     block_hashes=block_hashes,
@@ -2629,12 +2655,156 @@ class FlexKVConnector:
             )
         return specs
 
+    def _state_group_specs(self) -> List[LayerGroupSpec]:
+        """One SWA-pool group per state tensor family: a group block is one
+        GPU state slot of each of its layers (``compress_ratio`` = page size, so
+        one SWA page is one slot)."""
+        specs = []
+        for group in self._state_groups:
+            sample = group["buffers"][0]
+            specs.append(
+                LayerGroupSpec(
+                    num_layers=len(group["buffers"]),
+                    num_kv_heads=1,
+                    head_size=int(sample[0].numel()),
+                    layer_indices=list(group["layer_ids"]),
+                    compress_ratio=self.page_size,
+                    dtype=sample.dtype,
+                )
+            )
+        return specs
+
+    def _configure_state_pool(self) -> None:
+        """Hold the linear-attention / Mamba state snapshots in FlexKV's SWA
+        pool: one slot per radix node, valid only at the node's end, a prefix
+        reusable only up to a node that holds one (``swa_aware`` lookups)."""
+        if self.enable_layerwise_requested():
+            raise NotImplementedError(
+                "FlexKV state pools do not support FLEXKV_ENABLE_LAYERWISE_TRANSFER yet"
+            )
+        if getattr(self.cache_config, "enable_gds", False):
+            raise NotImplementedError("FlexKV state pools do not support GDS")
+        if self._chunked_prefetch:
+            # Chunked prefetch sizes host budgets from SWA KV pages.
+            logger.warning("[FlexKV] chunked prefetch is off with a state pool")
+            self._chunked_prefetch = False
+            self.cache_config.enable_chunked_prefetch = False
+        for group in self._state_groups:
+            buffers = group["buffers"]
+            if len(buffers) != len(group["layer_ids"]):
+                raise ValueError(
+                    f"FlexKV state group {group['name']!r}: {len(buffers)} buffers "
+                    f"for {len(group['layer_ids'])} layer ids"
+                )
+            sample = buffers[0]
+            if any(b.shape != sample.shape or b.dtype != sample.dtype for b in buffers):
+                raise ValueError(f"FlexKV state group {group['name']!r} has mixed shapes")
+            if any(not b[0].is_contiguous() or b.stride(0) != b[0].numel() for b in buffers):
+                raise ValueError(
+                    f"FlexKV state group {group['name']!r}: a slot must be one "
+                    "contiguous row of its layer buffer"
+                )
+        specs = self._state_group_specs()
+        per_rank_bytes = sum(
+            spec.num_layers * spec.head_size * spec.dtype.itemsize for spec in specs
+        )
+        copies = max(1, int(self.model_config.tp_size_per_node))
+        capacities = getattr(self.flexkv_config.user_config, "swa", None) or {}
+        num_slots = int(capacities.get("num_cpu_slots", 64))
+        num_ssd_slots = int(capacities.get("num_ssd_slots", 0))
+        if self.cache_config.enable_ssd and num_ssd_slots == 0:
+            num_ssd_slots = num_slots
+        num_remote_slots = int(capacities.get("num_remote_slots", 0))
+        self.cache_config.swa = SWAPoolConfig(
+            enabled=True,
+            num_slots=num_slots,
+            num_ssd_slots=num_ssd_slots if self.cache_config.enable_ssd else 0,
+            num_remote_slots=num_remote_slots if self.cache_config.enable_remote else 0,
+            num_swa_layers=sum(spec.num_layers for spec in specs),
+            bytes_per_token_per_layer=1,
+            window_blocks=1,
+            multi_group=True,
+            snapshot_bytes=per_rank_bytes * copies,
+            rank_sharded=copies > 1,
+            layer_groups=specs,
+        )
+        self.cache_config.enable_swa_transfer = True
+        logger.info(
+            "[FlexKV] state pool: %d groups (%s), %d layers, %.1f MiB per rank per "
+            "snapshot x %d ranks, slots cpu=%d ssd=%d remote=%d %s",
+            len(specs),
+            ",".join(str(g["name"]) for g in self._state_groups),
+            self.cache_config.swa.num_swa_layers,
+            per_rank_bytes / 2**20,
+            copies,
+            self.cache_config.swa.num_slots,
+            self.cache_config.swa.num_ssd_slots,
+            self.cache_config.swa.num_remote_slots,
+            self._label,
+        )
+
+    @staticmethod
+    def enable_layerwise_requested() -> bool:
+        return bool(int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0")))
+
+    def _state_registration(self):
+        """(swa_caches, swa_layout, swa_layer_groups, swa_gpu_layouts,
+        swa_handles_per_group) registering the state groups as the SWA pool."""
+        tp = max(1, int(self.model_config.tp_size_per_node))
+        caches, layouts, handles = [], [], []
+        for group in self._state_groups:
+            buffers = list(group["buffers"])
+            sample = buffers[0]
+            layouts.append(
+                KVCacheLayout(
+                    type=KVCacheLayoutType.LAYERFIRST,
+                    num_layer=len(buffers),
+                    num_block=sample.shape[0],
+                    tokens_per_block=1,
+                    num_head=1,
+                    head_size=int(sample[0].numel()),
+                    kv_dim=1,
+                    # >1: every rank owns a private slice of a host slot.
+                    num_kv_heads=tp,
+                )
+            )
+            handles.append(buffers)
+            caches.extend(buffers)
+        return caches, layouts[0], self._state_group_specs(), layouts, handles
+
     def _build_indexer_layer_group_specs(
         self,
         kv_caches: List[torch.Tensor],
         indexer_group: _IndexerBufferGroup,
     ) -> List[LayerGroupSpec]:
         _, num_kv_heads, head_size = kv_caches[0].shape
+        if self._attention_layer_ids is not None:
+            # A hybrid model: kvcache holds only its attention layers.
+            ids = self._attention_layer_ids
+            if len(kv_caches) != len(ids) or indexer_group.logical_layer_count != len(ids):
+                raise RuntimeError(
+                    "FlexKV attention layer count mismatch: "
+                    f"kv={len(kv_caches)} indexer={indexer_group.logical_layer_count} "
+                    f"layer_ids={len(ids)}"
+                )
+            return [
+                LayerGroupSpec(
+                    num_layers=len(ids),
+                    num_kv_heads=num_kv_heads,
+                    head_size=head_size,
+                    layer_indices=list(ids),
+                    compress_ratio=1,
+                    dtype=kv_caches[0].dtype,
+                ),
+                LayerGroupSpec(
+                    num_layers=len(indexer_group.buffers),
+                    num_kv_heads=1,
+                    head_size=indexer_group.buffers[0].shape[1],
+                    layer_indices=[ids[i] for i in indexer_group.layer_indices],
+                    compress_ratio=self.page_size,
+                    dtype=indexer_group.buffers[0].dtype,
+                ),
+            ]
         if indexer_group.logical_layer_count != self.rank_info.num_layers_per_pp_stage:
             raise RuntimeError(
                 "FlexKV indexer logical layer count mismatch: "
@@ -2709,10 +2879,24 @@ class FlexKVConnector:
                     self._sync_ctx.all_reduce_min(int(value)),
                 )
 
+    def _has_swa_pool(self) -> bool:
+        """Whether a prefix is reusable only at nodes holding an SWA/state slot."""
+        return self._swa_kv_pool is not None or self._state_groups is not None
+
     def _build_swa_slot_mapping(
-        self, full_indices: torch.Tensor
+        self, full_indices: torch.Tensor, state_slot: Optional[int] = None
     ) -> Optional[torch.Tensor]:
-        """Translate full-pool indices and keep only the mapped SWA tail."""
+        """Translate full-pool indices and keep only the mapped SWA tail.
+
+        A state pool has no token mapping: its snapshot is the GPU state slot
+        ``state_slot``, addressed as one page (one SWA block) of that slot."""
+        if self._state_groups is not None:
+            if state_slot is None or int(state_slot) < 0:
+                return None
+            return (
+                torch.arange(self.page_size, dtype=torch.int64)
+                + int(state_slot) * self.page_size
+            )
         if self._swa_kv_pool is None:
             return None
         translate = getattr(self._kvcache, "translate_loc_from_full_to_swa", None)
@@ -2850,16 +3034,38 @@ class FlexKVConnector:
                 num_kv_heads=1,
             )
 
+        swa_kwargs = {}
+        if self._state_groups is not None:
+            (swa_caches, swa_layout, swa_layer_groups, swa_gpu_layouts,
+             swa_handles_per_group) = self._state_registration()
+            swa_kwargs = dict(
+                swa_caches=swa_caches,
+                swa_layout=swa_layout,
+                swa_layer_groups=swa_layer_groups,
+                swa_gpu_layouts=swa_gpu_layouts,
+                swa_handles_per_group=swa_handles_per_group,
+            )
         if indexer_group is not None and indexer_layout is not None:
             indexer_buffers = indexer_group.buffers
+            main_layout = gpu_layout
+            if self._attention_layer_ids is not None:
+                # The group layouts cover only the attention layers; the
+                # primary layout owns the stage's whole layer-id namespace.
+                main_layout = replace(gpu_layout, num_layer=len(kv_caches))
             self.tp_client.register_to_server(
                 kv_caches=list(kv_caches) + list(indexer_buffers),
                 kv_layout=gpu_layout,
                 layer_groups=self._build_indexer_layer_group_specs(
                     kv_caches, indexer_group
                 ),
-                gpu_layouts=[gpu_layout, indexer_layout],
+                gpu_layouts=[main_layout, indexer_layout],
                 handles_per_group=[list(kv_caches), list(indexer_buffers)],
+                **swa_kwargs,
+            )
+        elif swa_kwargs:
+            raise NotImplementedError(
+                "FlexKV state pools need the layer-group registration "
+                "(a DSA/indexer attention pool)"
             )
         else:
             self.tp_client.register_to_server(

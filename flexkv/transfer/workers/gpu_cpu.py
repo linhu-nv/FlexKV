@@ -357,6 +357,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     swa_gpu_blocks_per_group, swa_gpu_layouts_per_group,
                     swa_cpu_kv_layout, swa_layer_groups, pool_id=PoolId.SWA,
                     cpu_tensor=swa_cpu_tensor, dtype=swa_dt,
+                    # >1 only for a rank-sharded state pool; any other SWA pool
+                    # keeps the main KV's mode, which sized its host blocks.
+                    num_kv_heads=max(self.num_kv_heads,
+                                     swa_gpu_layouts_per_group[0][0].num_kv_heads),
                 )
             else:
                 imported_swa = [self._import_tensor_handles(h) for h in swa_gpu_blocks]
@@ -716,6 +720,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         pool_id: PoolId = PoolId.FULL_KV,
         cpu_tensor: Optional[torch.Tensor] = None,
         dtype: Optional[torch.dtype] = None,
+        num_kv_heads: Optional[int] = None,
     ) -> "_Pool":
         """Compile one pool's layer groups into regions + per-group thread groups.
 
@@ -732,6 +737,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         name = pool_id.name.lower()
         cpu_tensor = self.cpu_tensor if cpu_tensor is None else cpu_tensor
         dtype = self.dtype if dtype is None else dtype
+        # The pool's addressing mode (see the RegionSpec below). A state pool
+        # whose ranks hold different slices keeps a private stretch per rank even
+        # when the main KV is rank-shared.
+        pool_num_kv_heads = self.num_kv_heads if num_kv_heads is None else num_kv_heads
         # Same host geometry as the non-TP worker: the CPU block layout does
         # not depend on how many GPUs write into it, only tp stride does.
         host_regions = compile_host_regions(
@@ -875,7 +884,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     # See the note on the RegionSpec below: this argument selects an
                     # addressing mode for the whole block, and the block is laid out
                     # per rank whatever a single group's head count happens to be.
-                    self.num_kv_heads,
+                    pool_num_kv_heads,
                 )
                 return {
                     'tp_thread_group': tp_thread_group,
@@ -922,7 +931,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 # measured at TP=2 and TP=4, it corrupts the sidecar under all
                 # three share modes (sharded/all_write/rank0_only) while the
                 # pool-wide value round-trips byte-exact.
-                num_kv_heads=self.num_kv_heads,
+                num_kv_heads=pool_num_kv_heads,
             ))
 
         # Bytes per block across every group of this pool: with layer groups a
